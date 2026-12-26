@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The page cannot load or send anything: only its own script and style run. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>Passkey test</title>
+<style>
+  body { font: 17px/1.5 -apple-system, system-ui, sans-serif; max-width: 32rem; margin: 0 auto; padding: 24px 20px; }
+  h1 { font-size: 1.6rem; margin: 0 0 8px; }
+  button { font: inherit; font-weight: 600; width: 100%; min-height: 50px; margin: 8px 0; border: 0; border-radius: 12px; background: #0066d6; color: #fff; }
+  button:disabled { opacity: .5; }
+  #result { margin-top: 16px; padding: 16px; border: 1px solid #8886; border-radius: 12px; }
+  #code { font: 600 1.7rem/1.4 ui-monospace, monospace; margin: 4px 0; overflow-wrap: anywhere; }
+  small { display: block; opacity: .75; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Passkey test</h1>
+<p>Does one passkey give the same secret on two devices? Create a passkey once, then get the code on each device and compare.</p>
+<button id="create">1. Create the test passkey (once)</button>
+<button id="show">2. Show the code on this device</button>
+<div id="result" role="status" hidden>
+  <div id="message"></div>
+  <div id="code"></div>
+  <small id="details"></small>
+</div>
+<p><small>The code is a short fingerprint. The secret itself is never shown, saved or sent. You can delete the passkey "Passkey test" in the Passwords app afterwards.</small></p>
+<script>
+const $ = id => document.getElementById(id);
+const bytes = text => new TextEncoder().encode(text);
+const random = n => crypto.getRandomValues(new Uint8Array(n));
+// Always the same input, so the same passkey must always give the same secret.
+const prf = { eval: { first: bytes("passkey-test/v1") } };
+
+async function fingerprint(label, data) {
+  const input = new Uint8Array([...bytes(label), ...new Uint8Array(data)]);
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", input)).slice(0, 8);
+  return [...hash].map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase().match(/.{4}/g).join(" ");
+}
+
+function say(message, code = "", details = "") {
+  $("result").hidden = false;
+  $("message").textContent = message; $("code").textContent = code; $("details").textContent = details;
+}
+
+async function run(work) {
+  $("create").disabled = $("show").disabled = true;
+  try { await work(); }
+  catch (e) { say(e.name === "NotAllowedError" ? "Cancelled, or no test passkey was found on this device." : `Did not work: ${e.name}: ${e.message}`); }
+  finally { $("create").disabled = $("show").disabled = false; }
+}
+
+$("create").onclick = () => run(async () => {
+  const made = await navigator.credentials.create({ publicKey: {
+    challenge: random(32), rp: { id: location.hostname, name: "Passkey test" },
+    user: { id: random(16), name: "Passkey test", displayName: "Passkey test" },
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+    authenticatorSelection: { residentKey: "required", userVerification: "required" }, extensions: { prf: {} },
+  } });
+  say(made.getClientExtensionResults().prf?.enabled ? "Passkey created. Now tap button 2." : "Passkey created, but this device says it cannot give a secret.");
+});
+
+$("show").onclick = () => run(async () => {
+  const used = await navigator.credentials.get({ publicKey: {
+    challenge: random(32), rpId: location.hostname, userVerification: "required", extensions: { prf },
+  } });
+  const secret = used.getClientExtensionResults().prf?.results?.first;
+  if (!secret) return say("This passkey gave no secret on this device.");
+  const code = await fingerprint("code", secret), id = await fingerprint("passkey", used.rawId);
+  const flags = new Uint8Array(used.response.authenticatorData)[32]; // bit 4: this passkey is synced
+  const before = localStorage.getItem(id); // only the fingerprint, to notice a change on this device
+  localStorage.setItem(id, code);
+  say(before === null ? "Code on this device:" : before === code ? "Same code as last time on this device:" : "WARNING: different from last time on this device:",
+      code, `Passkey ${id}. ${flags & 16 ? "Synced to your other devices." : "Not synced: it is only on this device."}`);
+});
+
+if (!window.PublicKeyCredential) { $("create").disabled = $("show").disabled = true; say("This browser does not support passkeys."); }
+</script>
+</body>
+</html>
