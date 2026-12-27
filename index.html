@@ -13,6 +13,8 @@
   h1 { font-size: 1.6rem; margin: 0 0 8px; }
   button { font: inherit; font-weight: 600; width: 100%; min-height: 50px; margin: 8px 0; border: 0; border-radius: 12px; background: #0066d6; color: #fff; }
   button:disabled { opacity: .5; }
+  h2 { font-size: 1.15rem; margin: 28px 0 4px; }
+  h2 + p { margin: 0 0 4px; }
   #result { margin-top: 16px; padding: 16px; border: 1px solid #8886; border-radius: 12px; }
   #code { font: 600 1.7rem/1.4 ui-monospace, monospace; margin: 4px 0; overflow-wrap: anywhere; }
   small { display: block; opacity: .75; overflow-wrap: anywhere; }
@@ -20,15 +22,20 @@
 </head>
 <body>
 <h1>Passkey test</h1>
-<p>Does one passkey give the same secret on two devices? Create a passkey once, then get the code on each device and compare.</p>
-<button id="create">1. Create the test passkey (once)</button>
-<button id="show">2. Show the code on this device</button>
+<p>Does one passkey give the same secret on two devices? In each test, tap button 1 on one device only. Then tap button 2 on both devices and compare the codes.</p>
+<h2>Test A: calculated secret</h2>
+<button id="create">A1. Create the test passkey (once)</button>
+<button id="show">A2. Show the code on this device</button>
+<h2>Test B: stored secret</h2>
+<p>Uses its own passkey, named "Stored test".</p>
+<button id="save">B1. Create and save (once)</button>
+<button id="read">B2. Read the code on this device</button>
 <div id="result" role="status" hidden>
   <div id="message"></div>
   <div id="code"></div>
   <small id="details"></small>
 </div>
-<p><small>The code is a short fingerprint. The secret itself is never shown, saved or sent. You can delete the passkey "Passkey test" in the Passwords app afterwards.</small></p>
+<p><small>The code is a short fingerprint. The secret itself is never shown, saved or sent. You can delete the passkeys "Passkey test" and "Stored test" in the Passwords app afterwards.</small></p>
 <script>
 const $ = id => document.getElementById(id);
 const bytes = text => new TextEncoder().encode(text);
@@ -47,38 +54,69 @@ function say(message, code = "", details = "") {
   $("message").textContent = message; $("code").textContent = code; $("details").textContent = details;
 }
 
+const busy = on => document.querySelectorAll("button").forEach(b => b.disabled = on);
+
+let unsaved = null; // test B: a new passkey that has no stored value yet
+
 async function run(work) {
-  $("create").disabled = $("show").disabled = true;
+  busy(true);
   try { await work(); }
-  catch (e) { say(e.name === "NotAllowedError" ? "Cancelled, or no test passkey was found on this device." : `Did not work: ${e.name}: ${e.message}`); }
-  finally { $("create").disabled = $("show").disabled = false; }
+  catch (e) { say(unsaved ? "The passkey exists, but nothing is saved in it yet. Tap B1 again." : e.name === "NotAllowedError" ? "Cancelled, or no test passkey was found on this device." : `Did not work: ${e.name}: ${e.message}`); }
+  finally { busy(false); }
 }
 
+const create = (name, extensions) => navigator.credentials.create({ publicKey: {
+  challenge: random(32), rp: { id: location.hostname, name: "Passkey test" },
+  user: { id: random(16), name, displayName: name },
+  pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+  authenticatorSelection: { residentKey: "required", userVerification: "required" }, extensions,
+} });
+const use = (extensions, allowCredentials = []) => navigator.credentials.get({ publicKey: {
+  challenge: random(32), rpId: location.hostname, userVerification: "required", allowCredentials, extensions,
+} });
+// Bit 4 of the flags: this passkey is synced.
+const about = async used => `Passkey ${await fingerprint("passkey", used.rawId)}. ` +
+  (new Uint8Array(used.response.authenticatorData)[32] & 16 ? "Synced to your other devices." : "Not synced: it is only on this device.");
+
 $("create").onclick = () => run(async () => {
-  const made = await navigator.credentials.create({ publicKey: {
-    challenge: random(32), rp: { id: location.hostname, name: "Passkey test" },
-    user: { id: random(16), name: "Passkey test", displayName: "Passkey test" },
-    pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
-    authenticatorSelection: { residentKey: "required", userVerification: "required" }, extensions: { prf: {} },
-  } });
-  say(made.getClientExtensionResults().prf?.enabled ? "Passkey created. Now tap button 2." : "Passkey created, but this device says it cannot give a secret.");
+  const made = await create("Passkey test", { prf: {} });
+  say(made.getClientExtensionResults().prf?.enabled ? "Passkey created. Now tap A2." : "Passkey created, but this device says it cannot give a secret.");
 });
 
 $("show").onclick = () => run(async () => {
-  const used = await navigator.credentials.get({ publicKey: {
-    challenge: random(32), rpId: location.hostname, userVerification: "required", extensions: { prf },
-  } });
+  const used = await use({ prf });
   const secret = used.getClientExtensionResults().prf?.results?.first;
-  if (!secret) return say("This passkey gave no secret on this device.");
+  if (!secret) return say("This passkey gave no secret on this device. Did you pick 'Passkey test'?");
   const code = await fingerprint("code", secret), id = await fingerprint("passkey", used.rawId);
-  const flags = new Uint8Array(used.response.authenticatorData)[32]; // bit 4: this passkey is synced
   const before = localStorage.getItem(id); // only the fingerprint, to notice a change on this device
   localStorage.setItem(id, code);
   say(before === null ? "Code on this device:" : before === code ? "Same code as last time on this device:" : "WARNING: different from last time on this device:",
-      code, `Passkey ${id}. ${flags & 16 ? "Synced to your other devices." : "Not synced: it is only on this device."}`);
+      code, await about(used));
 });
 
-if (!window.PublicKeyCredential) { $("create").disabled = $("show").disabled = true; say("This browser does not support passkeys."); }
+// Test B. The secret is random, made once and saved inside the passkey, so no device has to calculate it.
+$("save").onclick = () => run(async () => {
+  if (!unsaved) {
+    const made = await create("Stored test", { largeBlob: { support: "required" } });
+    if (!made.getClientExtensionResults().largeBlob?.supported) return say("This device cannot store data in a passkey. Delete \"Stored test\" again.");
+    unsaved = made.rawId;
+  }
+  const secret = random(32);
+  say("Passkey created. Approve once more to save the secret in it. If nothing appears, tap B1 again.");
+  const used = await use({ largeBlob: { write: secret } }, [{ type: "public-key", id: unsaved }]);
+  if (!used.getClientExtensionResults().largeBlob?.written) return say("The secret was NOT saved. Tap B1 to try again.");
+  unsaved = null;
+  say("Saved. Now tap B2. Code of the saved secret:", await fingerprint("code", secret), await about(used));
+});
+
+$("read").onclick = () => run(async () => {
+  const used = await use({ largeBlob: { read: true } });
+  const secret = used.getClientExtensionResults().largeBlob?.blob;
+  if (!secret) return say("No stored secret found in this passkey. Did you pick \"Stored test\"? If yes, wait a minute for it to sync and try again.", "", await about(used));
+  say("Stored code on this device:", await fingerprint("code", secret), await about(used));
+});
+
+if (!window.PublicKeyCredential) { busy(true); say("This browser does not support passkeys."); }
 </script>
 </body>
 </html>
